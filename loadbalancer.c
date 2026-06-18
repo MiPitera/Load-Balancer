@@ -5,20 +5,19 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/sctp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <syslog.h>
 #include <unistd.h>
 
 #define MAX_BACKENDS 32
-#define MAX_EVENTS   64
 
 struct backend {
     struct in_addr ip;
@@ -26,28 +25,19 @@ struct backend {
     uint16_t sctp_port;
     uint16_t services[MAX_SERVICES];
     size_t   n_services;
-    uint32_t load;       /* z ostatniego MSG_HEALTH_RESP  */
+    uint32_t load;       /* z ostatniego MSG_HEALTH_RESP, [0, LOAD_SCALE] */
     int      fail_count; /* kolejne nieudane health-checki */
     bool     alive;
 };
 
-/* Wspoldzielony rejestr wezlow; chroniony mutexem, modyfikowany
- * przez watek glowny (announce) i watek health-check. */
+/* Wspoldzielony rejestr wezlow; chroniony mutexem, modyfikowany przez
+ * watek glowny (announce), watki klientow (routing) i watek health-check. */
 static struct backend backends[MAX_BACKENDS];
 static size_t backend_count;
 static pthread_mutex_t backend_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Flaga zakonczenia ustawiana przez handler sygnalow. */
 static volatile sig_atomic_t running = 1;
-
-/* Polaczenie klienckie w epoll; dla gniazd nasluchujacych uzywamy
- * statycznych instancji rozpoznawanych po adresie (data.ptr). */
-struct conn {
-    int fd;
-    struct conn_buf cb;
-};
-
-static struct conn mcast_conn, listen_conn;
 
 /* ------------------------------------------------------------------ */
 /*  Obsluga sygnalow                                                  */
@@ -57,7 +47,6 @@ static void sig_handler(int sig)
 {
     if (sig == SIGTERM || sig == SIGINT)
         running = 0;
-    /* SIGHUP: w przyszlosci mozna dodac przeladowanie konfiguracji */
 }
 
 static void setup_signals(void)
@@ -66,7 +55,7 @@ static void setup_signals(void)
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sig_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; /* bez SA_RESTART - epoll_wait zwroci EINTR */
+    sa.sa_flags = 0; /* bez SA_RESTART - poll zwroci EINTR */
 
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
@@ -111,7 +100,6 @@ static void daemonize(void)
         exit(EXIT_FAILURE);
     }
 
-    /* Przekierowanie stdio do /dev/null */
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
@@ -160,6 +148,9 @@ static int tcp_listen_socket(uint16_t port)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+
+    /* Nasluch nieblokujacy: accept() po POLLIN nie zablokuje watku glownego. */
+    fcntl(fd, F_SETFL, O_NONBLOCK);
 
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
@@ -251,42 +242,17 @@ static void handle_announce(int fd)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Klienci: accept / drop / routing / forwarding                     */
+/*  Routing per zadanie                                               */
 /* ------------------------------------------------------------------ */
 
-static void accept_client(int epfd, int listen_fd)
+/* Wybor zywego backendu o najmniejszym load, ktorego services[] zawiera
+ * service_type, z pominieciem indeksow w tried[]. Wpisy w backends[] nie
+ * sa nigdy usuwane, wiec indeks jest stabilnym identyfikatorem wezla.
+ * Zwraca indeks (kopia wpisu przez *out) lub -1 gdy brak kandydata. */
+static int route_request(uint16_t service_type, const int *tried,
+                         size_t n_tried, struct backend *out)
 {
-    int fd = accept(listen_fd, NULL, NULL);
-    if (fd < 0)
-        return;
-
-    struct conn *c = calloc(1, sizeof(*c));
-    if (!c) {
-        close(fd);
-        return;
-    }
-    c->fd = fd;
-
-    fcntl(fd, F_SETFL, O_NONBLOCK);
-    struct epoll_event ev = { .events = EPOLLIN, .data.ptr = c };
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        close(fd);
-        free(c);
-    }
-}
-
-static void drop_client(int epfd, struct conn *c)
-{
-    epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
-    close(c->fd);
-    free(c);
-}
-
-/* Wybor zywego backendu o najmniejszym load, ktorego services[]
- * zawiera service_type.  Zwraca wskaznik lub NULL. */
-static struct backend *route_request(uint16_t service_type)
-{
-    struct backend *best = NULL;
+    int best = -1;
 
     pthread_mutex_lock(&backend_lock);
 
@@ -295,121 +261,132 @@ static struct backend *route_request(uint16_t service_type)
         if (!b->alive)
             continue;
 
+        bool skip = false;
+        for (size_t k = 0; k < n_tried; k++)
+            if (tried[k] == (int)i) {
+                skip = true;
+                break;
+            }
+        if (skip)
+            continue;
+
         bool has_svc = false;
-        for (size_t j = 0; j < b->n_services; j++) {
+        for (size_t j = 0; j < b->n_services; j++)
             if (b->services[j] == service_type) {
                 has_svc = true;
                 break;
             }
-        }
         if (!has_svc)
             continue;
 
-        if (!best || b->load < best->load)
-            best = b;
+        if (best < 0 || b->load < backends[best].load)
+            best = (int)i;
     }
+
+    if (best >= 0)
+        *out = backends[best];
 
     pthread_mutex_unlock(&backend_lock);
     return best;
 }
 
-/* Nawiazuje polaczenie TCP z backendem, przekazuje pelny payload
- * MSG_REQ (service_type + dane) i odbiera MSG_RESP.
- * Zwraca 0 przy sukcesie, -1 przy bledzie. */
-static int forward_to_backend(struct backend *b,
-                              const void *req_payload, uint16_t req_len,
-                              void *resp_payload, uint16_t *resp_len)
+/* Blokujace polaczenie TCP z backendem. Zwraca fd lub -1. */
+static int connect_backend(const struct backend *b)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
-
-    struct timeval tv = { HEALTHCHECK_TIMEOUT_S, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_addr   = b->ip,
         .sin_port   = htons(b->tcp_port),
     };
-
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fd);
         return -1;
     }
-
-    if (tlv_send(fd, MSG_REQ, req_payload, req_len) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    uint16_t type;
-    int rc = tlv_recv(fd, &type, resp_payload, resp_len);
-    close(fd);
-
-    if (rc != 1 || type != MSG_RESP)
-        return -1;
-    return 0;
+    return fd;
 }
 
-static void handle_client(int epfd, struct conn *c)
+/* Oznacza wezel jako martwy (po nieudanym connect / zerwaniu w trakcie).
+ * Health-check przywroci go, gdy znow zacznie odpowiadac. */
+static void mark_dead(int idx)
 {
-    ssize_t n = conn_buf_fill(c->fd, &c->cb);
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-        drop_client(epfd, c);
-        return;
+    pthread_mutex_lock(&backend_lock);
+    if (idx >= 0 && (size_t)idx < backend_count)
+        backends[idx].alive = false;
+    pthread_mutex_unlock(&backend_lock);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Watek klienta: per zadanie routing + forward do backendu          */
+/* ------------------------------------------------------------------ */
+
+/* Realizuje jedno zadanie z failoverem: probuje kolejne zywe backendy
+ * danej uslugi az do udanej wymiany req/resp. Zwraca 0 gdy odpowiedz
+ * (lub MSG_ERROR) wyslano do klienta, -1 gdy klient ma byc zamkniety. */
+static int serve_request(int cfd, uint16_t service_type,
+                         const char *req, uint16_t req_len)
+{
+    int tried[MAX_BACKENDS];
+    size_t n_tried = 0;
+    struct backend cand;
+    int idx;
+
+    while ((idx = route_request(service_type, tried, n_tried, &cand)) >= 0) {
+        int bfd = connect_backend(&cand);
+        if (bfd >= 0) {
+            char resp[TLV_MAX_PAYLOAD];
+            uint16_t rtype, rlen;
+
+            if (tlv_send(bfd, MSG_REQ, req, req_len) == 0 &&
+                tlv_recv(bfd, &rtype, resp, &rlen) == 1 &&
+                rtype == MSG_RESP) {
+                close(bfd);
+                syslog(LOG_INFO, "req svc=%u -> %s:%u (load=%.1f%%)",
+                       service_type, inet_ntoa(cand.ip), cand.tcp_port,
+                       cand.load * 100.0 / LOAD_SCALE);
+                return tlv_send(cfd, MSG_RESP, resp, rlen);
+            }
+            close(bfd); /* padl w trakcie obslugi -> failover */
+        }
+
+        syslog(LOG_WARNING, "backend %s:%u failed, failover",
+               inet_ntoa(cand.ip), cand.tcp_port);
+        mark_dead(idx);
+        tried[n_tried++] = idx;
     }
 
-    uint16_t type, len;
-    char payload[TLV_MAX_PAYLOAD];
-    int rc;
+    uint16_t err = htons(ERR_NO_BACKEND);
+    syslog(LOG_WARNING, "no backend for service %u", service_type);
+    return tlv_send(cfd, MSG_ERROR, &err, sizeof(err));
+}
 
-    while ((rc = tlv_extract(&c->cb, &type, payload, &len)) == 1) {
-        if (type != MSG_REQ || len < sizeof(uint16_t)) {
-            drop_client(epfd, c);
-            return;
-        }
+static void *handle_client(void *arg)
+{
+    int cfd = *(int *)arg;
+    free(arg);
+
+    for (;;) {
+        uint16_t type, len;
+        char payload[TLV_MAX_PAYLOAD];
+
+        if (tlv_recv(cfd, &type, payload, &len) != 1)
+            break;
+        if (type != MSG_REQ || len < sizeof(uint16_t))
+            break;
 
         uint16_t service_type;
         memcpy(&service_type, payload, sizeof(service_type));
         service_type = ntohs(service_type);
 
-        struct backend *b = route_request(service_type);
-        if (!b) {
-            uint16_t err = htons(ERR_NO_BACKEND);
-            syslog(LOG_WARNING, "no backend for service %u", service_type);
-            if (tlv_send(c->fd, MSG_ERROR, &err, sizeof(err)) < 0) {
-                drop_client(epfd, c);
-                return;
-            }
-            continue;
-        }
-
-        syslog(LOG_DEBUG, "routing svc=%u -> %s:%u (load=%u)",
-               service_type, inet_ntoa(b->ip), b->tcp_port, b->load);
-
-        char resp[TLV_MAX_PAYLOAD];
-        uint16_t resp_len;
-
-        if (forward_to_backend(b, payload, len, resp, &resp_len) < 0) {
-            syslog(LOG_WARNING, "forward failed for svc=%u -> %s:%u",
-                   service_type, inet_ntoa(b->ip), b->tcp_port);
-            uint16_t err = htons(ERR_NO_BACKEND);
-            if (tlv_send(c->fd, MSG_ERROR, &err, sizeof(err)) < 0) {
-                drop_client(epfd, c);
-                return;
-            }
-            continue;
-        }
-
-        if (tlv_send(c->fd, MSG_RESP, resp, resp_len) < 0) {
-            drop_client(epfd, c);
-            return;
-        }
+        if (serve_request(cfd, service_type, payload, len) != 0)
+            break; /* klient rozlaczony */
     }
-    if (rc < 0)
-        drop_client(epfd, c);
+
+    close(cfd);
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -425,7 +402,6 @@ static void *health_thread(void *arg)
         if (!running)
             break;
 
-        /* Kopia potrzebnych danych pod lockiem, probe juz bez niego. */
         struct {
             struct in_addr ip;
             uint16_t sctp_port;
@@ -473,10 +449,13 @@ static void *health_thread(void *arg)
 
                         if (resp.status == HEALTH_OK) {
                             ok = true;
+                            uint32_t load = ntohl(resp.load);
                             pthread_mutex_lock(&backend_lock);
                             size_t idx = targets[i].idx;
                             if (idx < backend_count) {
-                                backends[idx].load = ntohl(resp.active_sessions);
+                                /* metryka obciazenia [0, LOAD_SCALE] -
+                                 * po niej route_request wybiera backend. */
+                                backends[idx].load = load;
                                 backends[idx].fail_count = 0;
                                 if (!backends[idx].alive) {
                                     backends[idx].alive = true;
@@ -514,19 +493,6 @@ static void *health_thread(void *arg)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Graceful shutdown: zamykanie gniazd i polaczen klienckich         */
-/* ------------------------------------------------------------------ */
-
-static void cleanup(int epfd, int mcast_fd, int listen_fd)
-{
-    close(mcast_fd);
-    close(listen_fd);
-    close(epfd);
-    syslog(LOG_INFO, "shutting down");
-    closelog();
-}
-
-/* ------------------------------------------------------------------ */
 /*  main                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -550,25 +516,13 @@ int main(int argc, char **argv)
             LOG_DAEMON);
     setup_signals();
 
-    mcast_conn.fd = mcast_socket();
-    if (mcast_conn.fd < 0)
+    int mcast_fd = mcast_socket();
+    if (mcast_fd < 0)
         die("multicast socket");
-    listen_conn.fd = tcp_listen_socket(BALANCER_PORT);
-    if (listen_conn.fd < 0)
+    int listen_fd = tcp_listen_socket(BALANCER_PORT);
+    if (listen_fd < 0)
         die("tcp listen");
 
-    int epfd = epoll_create1(0);
-    if (epfd < 0)
-        die("epoll_create1");
-
-    struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &mcast_conn };
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, mcast_conn.fd, &ev) < 0)
-        die("epoll_ctl mcast");
-    ev.data.ptr = &listen_conn;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, listen_conn.fd, &ev) < 0)
-        die("epoll_ctl listen");
-
-    /* Watek health-check */
     pthread_t hc_tid;
     if (pthread_create(&hc_tid, NULL, health_thread, NULL) != 0)
         die("pthread_create health");
@@ -579,25 +533,41 @@ int main(int argc, char **argv)
            daemon_mode ? " (daemon)" : "");
 
     while (running) {
-        struct epoll_event events[MAX_EVENTS];
-        int n = epoll_wait(epfd, events, MAX_EVENTS, 1000);
+        struct pollfd pfds[2] = {
+            { mcast_fd, POLLIN, 0 },
+            { listen_fd, POLLIN, 0 },
+        };
 
+        int n = poll(pfds, 2, 1000);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            die("epoll_wait");
+            die("poll");
         }
-        for (int i = 0; i < n; i++) {
-            struct conn *c = events[i].data.ptr;
-            if (c == &mcast_conn)
-                handle_announce(c->fd);
-            else if (c == &listen_conn)
-                accept_client(epfd, c->fd);
-            else
-                handle_client(epfd, c);
+
+        if (pfds[0].revents & POLLIN)
+            handle_announce(mcast_fd);
+
+        if (pfds[1].revents & POLLIN) {
+            int cfd = accept(listen_fd, NULL, NULL);
+            if (cfd < 0)
+                continue;
+
+            int *arg = malloc(sizeof(int));
+            pthread_t tid;
+            if (!arg || pthread_create(&tid, NULL, handle_client, arg) != 0) {
+                free(arg);
+                close(cfd);
+                continue;
+            }
+            *arg = cfd;
+            pthread_detach(tid);
         }
     }
 
-    cleanup(epfd, mcast_conn.fd, listen_conn.fd);
+    close(mcast_fd);
+    close(listen_fd);
+    syslog(LOG_INFO, "shutting down");
+    closelog();
     return EXIT_SUCCESS;
 }
